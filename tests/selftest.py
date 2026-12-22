@@ -117,6 +117,14 @@ class Face:
         self.id = kw.get("id")
 
 
+class Reply:
+    type = "reply"
+
+    def __init__(self, id="", sender_id=None, **kw):
+        self.id = id
+        self.sender_id = sender_id
+
+
 class Image:
     type = "image"
     fail_download = False
@@ -188,7 +196,7 @@ def _install_stubs():
     st.StarTools = StarTools
 
     comp = types.ModuleType("astrbot.api.message_components")
-    for cls in (At, AtAll, Face, Image, Plain):
+    for cls in (At, AtAll, Face, Image, Plain, Reply):
         setattr(comp, cls.__name__, cls)
 
     api.event, api.star, api.message_components = ev, st, comp
@@ -211,6 +219,23 @@ _spec.loader.exec_module(main)
 
 
 # --------------------------------------------------------------------------- 假事件
+class FakeAPI:
+    def __init__(self, messages=None, fail_delete=False):
+        self.messages = messages or {}
+        self.fail_delete = fail_delete
+        self.calls = []
+
+    async def call_action(self, action, **params):
+        self.calls.append((action, params))
+        if action == "get_msg":
+            return self.messages.get(params.get("message_id"), {})
+        if action == "delete_msg":
+            if self.fail_delete:
+                raise RuntimeError("delete_msg failed (stub)")
+            return {"status": "ok"}
+        return {}
+
+
 class FakeEvent:
     def __init__(
         self,
@@ -222,6 +247,8 @@ class FakeEvent:
         sender_name="甲",
         session_id="1",
         admin=True,
+        self_id="99999",
+        api=None,
     ):
         self.message_obj = types.SimpleNamespace(raw_message=raw, message=message or [])
         self._outline = outline or text
@@ -230,6 +257,9 @@ class FakeEvent:
         self._sender_name = sender_name
         self._session_id = session_id
         self._admin = admin
+        self._self_id = self_id
+        self.bot = types.SimpleNamespace(api=api) if api is not None else None
+        self.stopped = False
         self.replies = []
 
     def get_message_outline(self):
@@ -250,8 +280,14 @@ class FakeEvent:
     def get_session_id(self):
         return self._session_id
 
+    def get_self_id(self):
+        return self._self_id
+
     def is_admin(self):
         return self._admin
+
+    def stop_event(self):
+        self.stopped = True
 
     def plain_result(self, text):
         return ("plain", text)
@@ -412,7 +448,79 @@ async def scenario():
     assert len(plugin._msg_cache) == 1, plugin._msg_cache
     print("消息缓存过期清理 ✅")
 
-    # 10. 卸载清理
+    # 10. 管理员回复机器人消息「撤回」
+    api = FakeAPI(messages={-2147483001: {"sender": {"user_id": 99999}}})
+    raw_msg = {"post_type": "message", "group_id": G, "message_id": 3001}
+
+    # 10a. 群聊带自动 @bot + 空格
+    ev = FakeEvent(
+        raw_msg,
+        message=[Reply(id="5001", sender_id="99999"), At(qq="99999"), Plain(" 撤回")],
+        admin=True,
+        api=api,
+    )
+    await plugin.recall_bot_message(ev)
+    assert ev.stopped and ("delete_msg", {"message_id": 5001}) in api.calls, (ev.stopped, api.calls)
+
+    # 10b. Reply.sender_id 缺失 + 负数 message_id + /撤回，走 get_msg 补齐
+    api.calls.clear()
+    ev = FakeEvent(
+        raw_msg,
+        message=[Reply(id="-2147483001", sender_id=None), Plain("/撤回")],
+        admin=True,
+        api=api,
+    )
+    await plugin.recall_bot_message(ev)
+    assert ev.stopped
+    assert api.calls == [
+        ("get_msg", {"message_id": -2147483001}),
+        ("delete_msg", {"message_id": -2147483001}),
+    ], api.calls
+
+    # 10c. 非管理员不触发、不拦事件
+    api.calls.clear()
+    ev = FakeEvent(
+        raw_msg,
+        message=[Reply(id="5002", sender_id="99999"), Plain("撤回")],
+        admin=False,
+        api=api,
+    )
+    await plugin.recall_bot_message(ev)
+    assert not ev.stopped and not api.calls
+
+    # 10d. 回复的不是机器人消息不触发、不拦事件
+    ev = FakeEvent(
+        raw_msg,
+        message=[Reply(id="5003", sender_id="20001"), Plain("撤回")],
+        admin=True,
+        api=api,
+    )
+    await plugin.recall_bot_message(ev)
+    assert not ev.stopped and not api.calls
+
+    # 10e. 非纯「撤回」文本或无引用不触发
+    for chain_case in (
+        [Reply(id="5004", sender_id="99999"), Plain("不要撤回")],
+        [Plain("撤回")],
+        [Reply(id="5004", sender_id="99999"), At(qq="20001"), Plain("撤回")],
+    ):
+        ev = FakeEvent(raw_msg, message=chain_case, admin=True, api=api)
+        await plugin.recall_bot_message(ev)
+        assert not ev.stopped and not api.calls
+
+    # 10f. delete_msg 失败不抛异常，且已阻断事件避免 LLM 回复
+    fail_api = FakeAPI(fail_delete=True)
+    ev = FakeEvent(
+        raw_msg,
+        message=[Reply(id="5005", sender_id="99999"), Plain("撤回")],
+        admin=True,
+        api=fail_api,
+    )
+    await plugin.recall_bot_message(ev)
+    assert ev.stopped and fail_api.calls == [("delete_msg", {"message_id": 5005})]
+    print("管理员回复机器人消息撤回（权限/校验/兜底/异常隔离）✅")
+
+    # 11. 卸载清理
     imgs_dir = plugin._images_dir
     await plugin.terminate()
     assert not imgs_dir.exists(), "卸载后图片目录应删除"

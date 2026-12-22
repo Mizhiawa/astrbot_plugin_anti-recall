@@ -22,7 +22,7 @@ from uuid import uuid4
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
-from astrbot.api.message_components import At, AtAll, Face, Image, Plain
+from astrbot.api.message_components import At, AtAll, Face, Image, Plain, Reply
 from astrbot.api.star import Context, Star, StarTools
 
 # 消息缓存条数上限，防止长期运行占用过多内存
@@ -35,6 +35,10 @@ RECALL_NOTICE_TYPES = ("group_recall", "friend_recall")
 # stop_event() 后，后面的处理器会被直接跳过。静默监听类插件往往会拦掉非唤醒消息，
 # 这里取一个足够大的值，保证消息总能在被拦截之前进入缓存。
 CACHE_LISTENER_PRIORITY = 100000
+# 管理员回复撤回处理器优先级：低于缓存监听器，高于默认处理器/LLM
+ADMIN_RECALL_PRIORITY = 100
+# 管理员回复机器人消息时触发撤回的文本
+RECALL_TRIGGERS = ("撤回", "/撤回")
 # 单张图片的下载超时（秒）
 IMAGE_TIMEOUT = 15
 # 单张图片体积上限，超过则跳过（避免动图/大图占满磁盘）
@@ -99,6 +103,15 @@ def _raw_get(raw, key: str, default=None):
         return raw.get(key, default)
     value = getattr(raw, key, None)
     return default if value is None else value
+
+
+def _parse_message_id(raw_id) -> int | str:
+    """把消息 ID 尽量转为 int（兼容负数 ID），非数字时保留字符串。"""
+    text = str(raw_id).strip()
+    try:
+        return int(text)
+    except ValueError:
+        return text
 
 
 @dataclass(slots=True)
@@ -722,3 +735,118 @@ class AntiRecallPlugin(Star):
         if record.sender_name and record.sender_name != record.sender_id:
             return f"{record.sender_name}({record.sender_id})"
         return record.sender_id or record.sender_name or "未知用户"
+
+    # ------------------------------------------------------------ 管理员回复撤回
+
+    @filter.event_message_type(
+        filter.EventMessageType.ALL,
+        priority=ADMIN_RECALL_PRIORITY,
+    )
+    @filter.platform_adapter_type(filter.PlatformAdapterType.AIOCQHTTP)
+    async def recall_bot_message(self, event: AstrMessageEvent):
+        """管理员回复机器人消息并发送「撤回」时，撤回被引用的那条机器人消息。"""
+        if not event.is_admin():
+            return
+
+        raw = getattr(event.message_obj, "raw_message", None)
+        post_type = _raw_get(raw, "post_type")
+        if post_type is not None and post_type != "message":
+            return
+
+        self_id = self._self_id(event, raw)
+        if not self_id:
+            return
+
+        reply = self._extract_recall_reply(event, self_id)
+        if reply is None:
+            return
+
+        reply_id = getattr(reply, "id", None)
+        if reply_id in (None, ""):
+            return
+        msg_id = _parse_message_id(reply_id)
+
+        reply_sender_id = await self._resolve_reply_sender_id(event, reply, msg_id)
+        if reply_sender_id != self_id:
+            return
+
+        event.stop_event()
+        api = self._onebot_api(event)
+        if api is None:
+            logger.warning("[防撤回] 当前事件不支持 OneBot API，无法撤回机器人消息。")
+            return
+        try:
+            await api.call_action("delete_msg", message_id=msg_id)
+            logger.info(
+                f"[防撤回] 管理员 {event.get_sender_id()} 撤回了机器人消息 id={msg_id}",
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[防撤回] 撤回机器人消息失败 id={msg_id}：{e}")
+
+    @staticmethod
+    def _self_id(event: AstrMessageEvent, raw) -> str:
+        get_self_id = getattr(event, "get_self_id", None)
+        value = get_self_id() if callable(get_self_id) else None
+        if value in (None, ""):
+            value = _raw_get(raw, "self_id")
+        return str(value).strip() if value not in (None, "") else ""
+
+    @staticmethod
+    def _onebot_api(event: AstrMessageEvent):
+        bot = getattr(event, "bot", None)
+        if bot is None:
+            return None
+        api = getattr(bot, "api", None)
+        if api is not None and hasattr(api, "call_action"):
+            return api
+        if hasattr(bot, "call_action"):
+            return bot
+        return None
+
+    @staticmethod
+    def _extract_recall_reply(event: AstrMessageEvent, self_id: str) -> Reply | None:
+        """若消息为「回复某条消息 +（可选 @机器人）+ 撤回」，返回其中的 Reply 组件。"""
+        reply: Reply | None = None
+        texts: list[str] = []
+        for comp in event.get_messages():
+            if isinstance(comp, Reply):
+                if reply is None:
+                    reply = comp
+            elif isinstance(comp, At):
+                if str(getattr(comp, "qq", "")) != self_id:
+                    return None
+            elif isinstance(comp, Plain):
+                texts.append(comp.text)
+            else:
+                return None
+
+        if reply is None:
+            return None
+        if "".join(texts).strip() not in RECALL_TRIGGERS:
+            return None
+        return reply
+
+    async def _resolve_reply_sender_id(
+        self,
+        event: AstrMessageEvent,
+        reply: Reply,
+        msg_id: int | str,
+    ) -> str:
+        """优先读取 Reply.sender_id，缺失时通过 OneBot get_msg 补齐。"""
+        sender_id = getattr(reply, "sender_id", None)
+        if sender_id not in (None, "", 0, "0"):
+            return str(sender_id).strip()
+        api = self._onebot_api(event)
+        if api is None:
+            return ""
+        try:
+            resp = await api.call_action("get_msg", message_id=msg_id)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[防撤回] 查询被引用消息失败 id={msg_id}：{e}")
+            return ""
+        if not isinstance(resp, dict):
+            return ""
+        data = resp.get("data") if isinstance(resp.get("data"), dict) else resp
+        sender = data.get("sender") if isinstance(data.get("sender"), dict) else {}
+        user_id = sender.get("user_id") or data.get("user_id")
+        return str(user_id).strip() if user_id not in (None, "") else ""
